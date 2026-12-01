@@ -137,7 +137,7 @@ test("computeAll end-to-end on synthetic history", () => {
   }
   const out = computeAll({ activities: acts, actMetrics, wellness: [{ id: "2026-10-30", vo2max: 47, restingHR: 50 }],
     settings: { rest: 50, max: 190, lthr: 168, tpSecPerKm: 270 }, today: "2026-10-31", now: Date.parse("2026-10-31T12:00:00") });
-  assert.equal(out.algorithmVersion, "1.6.1");
+  assert.equal(out.algorithmVersion, "1.7.0");
   const h = out.current.runningFitness.history;
   assert.ok(h.length >= 3 && h.every((x, i) => i === 0 || x.date > h[i - 1].date), "weekly Running Fitness history in date order");
   assert.equal(h[h.length - 1].score.male, out.current.runningFitness.scoreBySex.male, "latest history point matches today");
@@ -306,4 +306,105 @@ test("Running Fitness uses COROS's scale (reproduces COROS screenshots)", () => 
   near(abilityScore(vdotFor(1000 / 210, 60)), 96.1, 1.5, "elite Endurance");
   // COROS Athlete A: threshold ~4:10/km -> Endurance 91.9
   near(abilityScore(vdotFor(1000 / 250, 60)), 91.9, 2.5, "Athlete A Endurance");
+});
+
+// ---- Running Fitness responds to training (v1.7.0) ----
+import { gapLoss, detrainLoss } from "../src/metrics/fitness.mjs";
+
+// Synthetic runner: speed = 0.025*HR - 0.5 + shift (shift < 0 = less fit). `plan(dayIndex)` -> minutes or 0.
+function runner({ start = "2026-01-01", days, plan, shift = () => 0, sport = "Run" }) {
+  const acts = [], actMetrics = {};
+  for (let i = 0; i < days; i++) {
+    const mins = plan(i);
+    if (!mins) continue;
+    const date = new Date(Date.parse(start) + i * 864e5 + 8 * 3600e3).toISOString().slice(0, 19);
+    const time = Array.from({ length: mins * 60 }, (_, k) => k);
+    const hr = time.map((k) => 135 + ((k + i * 97) % 1200) / 1200 * 25);
+    const v = hr.map((h) => 0.025 * h - 0.5 + shift(i));
+    const id = "x" + i;
+    const dist = v.reduce((s, x) => s + x, 0) / 1000;
+    acts.push({ id, date, sport, distance: +dist.toFixed(2), duration: mins * 60, heartRateAvg: 148, speed: dist * 1000 / (mins * 60) });
+    actMetrics[id] = { hrSpeedBins: hrSpeedBins({ time, heartrate: hr, velocity_smooth: v }), load: 60 };
+  }
+  return { acts, actMetrics };
+}
+function rfOn({ acts, actMetrics }, today) {
+  const tp = estimateThresholdPace({ activities: acts, actMetrics, lthr: 163, vo2max: 45, today });
+  const settings = { rest: 50, max: 185, lthr: 163, tpSecPerKm: tp?.tpSecPerKm, sources: { tpSecPerKm: tp?.source } };
+  return computeAll({ activities: acts, actMetrics, wellness: [], settings, today, now: Date.parse(today + "T12:00:00") }).current.runningFitness;
+}
+const dayN = (n, start = "2026-01-01") => new Date(Date.parse(start) + n * 864e5).toISOString().slice(0, 10);
+
+test("Detraining: a break never raises the score, and the drop is bounded", () => {
+  const r = runner({ days: 150, plan: (i) => (i < 120 && i % 2 === 0 ? 40 : 0) });
+  const base = rfOn(r, dayN(119)).scoreBySex.male;
+  let prev = base;
+  for (const w of [1, 2, 4, 6, 8, 12]) {
+    const s = rfOn(r, dayN(119 + 7 * w)).scoreBySex.male;
+    assert.ok(s != null && s <= prev + 0.05, `week ${w}: ${s} vs ${prev}`);
+    prev = s;
+  }
+  assert.ok(base - prev > 1 && base - prev < 8, `drop after 12 weeks off: ${base - prev}`);
+  assert.equal(gapLoss(10), 0);
+  assert.equal(gapLoss(400), 0.12);
+});
+
+test("Detraining: history has points through a break (no blanks)", () => {
+  const r = runner({ days: 200, plan: (i) => (i < 120 && i % 2 === 0 ? 40 : 0) });
+  const h = rfOn(r, dayN(199)).history;
+  const inBreak = h.filter((x) => x.date > dayN(165));
+  assert.ok(inBreak.length >= 4 && inBreak.every((x) => x.score.male != null));
+});
+
+test("Comeback: a single run after a break does not restore fitness at once", () => {
+  const t = [];
+  for (let i = 0; i < 60; i += 2) t.push(Date.parse(dayN(i)));
+  t.push(Date.parse(dayN(116)));                                   // one run after ~8 weeks off
+  const before = detrainLoss(t.slice(0, -1), Date.parse(dayN(116)));
+  const after = detrainLoss(t, Date.parse(dayN(117)));
+  for (let i = 118; i <= 158; i += 2) t.push(Date.parse(dayN(i)));   // then running regularly again
+  const mid = detrainLoss(t, Date.parse(dayN(137)));
+  const later = detrainLoss(t, Date.parse(dayN(116 + 43)));
+  assert.ok(mid > 0.03 && mid < after, `3 weeks after resuming: ${mid}`);
+  assert.ok(before > 0.1 && after > 0.09, `before ${before} after ${after}`);
+  assert.ok(later < 0.05, `6 weeks after resuming: ${later}`);
+});
+
+test("Taper: two lighter weeks at the same fitness cost almost nothing", () => {
+  const steady = runner({ days: 120, plan: (i) => (i % 2 === 0 ? 40 : 0) });
+  const taper = runner({ days: 120, plan: (i) => (i % 2 === 0 ? (i >= 106 ? 20 : 40) : 0) });
+  const a = rfOn(steady, dayN(119)).scoreBySex.male, b = rfOn(taper, dayN(119)).scoreBySex.male;
+  assert.ok(Math.abs(a - b) <= 0.3, `steady ${a} vs taper ${b}`);
+});
+
+test("Threshold pace follows recent fitness within weeks and never jumps", () => {
+  // Fit for 80 days, then 4 weeks of slower pace at the same HR.
+  const r = runner({ days: 110, plan: (i) => (i % 2 === 0 ? 40 : 0), shift: (i) => (i >= 80 ? -0.25 : 0) });
+  let prev = null, maxStep = 0;
+  for (let d = 10; d < 110; d += 2) {
+    const tp = estimateThresholdPace({ activities: r.acts, actMetrics: r.actMetrics, lthr: 163, vo2max: 45, today: dayN(d) }).tpSecPerKm;
+    if (prev != null && d > 14) maxStep = Math.max(maxStep, Math.abs(tp - prev));
+    prev = tp;
+  }
+  assert.ok(maxStep < 10, `largest step between runs ${maxStep} s/km`);
+  const fit = estimateThresholdPace({ activities: r.acts, actMetrics: r.actMetrics, lthr: 163, vo2max: 45, today: dayN(79) }).tpSecPerKm;
+  const now = estimateThresholdPace({ activities: r.acts, actMetrics: r.actMetrics, lthr: 163, vo2max: 45, today: dayN(109) }).tpSecPerKm;
+  // Full shift would be ~+25 s/km at this speed; most of it should show after 4 weeks.
+  assert.ok(now - fit > 12, `threshold pace moved ${now - fit} s/km`);
+});
+
+test("Volume: steady light runner is not penalised; cycling does not hold up running fitness", () => {
+  const light = runner({ days: 400, plan: (i) => (i % 4 === 0 ? 25 : 0) });
+  const rf = rfOn(light, dayN(399));
+  near(rf.volumeRatio, 1, 0.15, "steady light runner volume ratio");
+  const p1 = racePredictor({ vdot: { base: 35, endurance: 36, speed: 37 }, longestRunKm6w: 30, volumeRatio: 1 });
+  const p2 = racePredictor({ vdot: { base: 35, endurance: 36, speed: 37 }, longestRunKm6w: 30, volumeRatio: 0.4 });
+  assert.ok(p2.marathon.seconds > p1.marathon.seconds && p2["5k"].seconds === p1["5k"].seconds, "volume only affects the marathon");
+  const p3 = racePredictor({ vdot: { base: 35, endurance: 36, speed: 37 }, longestRunKm6w: 5, volumeRatio: 0.4 });
+  near(p3.marathon.seconds / p1.marathon.seconds, 1.08, 0.002, "long-run and volume penalties are not added");
+  // Runner switches to cycling only: running score must still fall.
+  const runs = runner({ days: 120, plan: (i) => (i < 80 && i % 2 === 0 ? 40 : 0) });
+  const rides = runner({ days: 120, plan: (i) => (i >= 80 && i % 2 === 0 ? 60 : 0), sport: "Ride" });
+  const mix = { acts: [...runs.acts, ...rides.acts.map((a) => ({ ...a, id: "b" + a.id }))], actMetrics: { ...runs.actMetrics, ...Object.fromEntries(Object.entries(rides.actMetrics).map(([k, v]) => ["b" + k, v])) } };
+  assert.ok(rfOn(mix, dayN(119)).scoreBySex.male < rfOn(runs, dayN(79)).scoreBySex.male - 0.5);
 });

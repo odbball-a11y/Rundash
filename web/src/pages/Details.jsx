@@ -188,7 +188,7 @@ function RunningFitnessTrend({ m }) {
     </div>
     {rows.length < 2 ? <NA>Not enough history yet</NA> : <LineChart height="lg" legend={show !== "overall"} labels={labels} series={series}
       yMin={vals.length ? Math.max(0, Math.floor(Math.min(...vals) / 5) * 5 - 5) : undefined} yMax={vals.length ? Math.min(100, Math.ceil(Math.max(...vals) / 5) * 5 + 5) : undefined} />}
-    <p className="lbl">One point per week, each worked out from the 6 weeks of running before it (same method as today's score, {scale} scale).<Est /></p>
+    <p className="lbl">One point per week, worked out from the running available at the time (same method as today's score, {scale} scale). It moves with your threshold pace, which gives your most recent runs the most weight. After 2 weeks without running it fades gradually (about 6% slower predictions after 5 weeks off, at most 12%), and comes back over about 6 weeks once you run regularly again. The marathon prediction is also held back while your long runs or weekly running time are below your usual.<Est /></p>
   </Card>;
 }
 
@@ -205,6 +205,7 @@ export function RunningFitnessDetail() {
           <tr><td><b>Speed</b></td><td className="muted">Intervals of 3–7 min in Anaerobic Endurance</td></tr>
           <tr><td><b>Sprint</b></td><td className="muted">Short sprints in Anaerobic Power</td></tr>
         </tbody></table>
+        {c.runningFitness?.gapLoss > 0 && <p className="muted">Reduced by {fmtNum(c.runningFitness.gapLoss * 100, 1)}% for time without running ({c.runningFitness.gapDays} days since your last run, or a recent break you are still coming back from).<Est /></p>}
         <p className="lbl">Speed is based on {c.runningFitness?.speedSource === "best efforts" ? `your recent best efforts (running fitness ${fmtNum(c.performanceVdot, 1)})` : "VO₂max"}.<Est /></p>
       </Card>
       <C.VO2Card m={m} data={data} to={null} />

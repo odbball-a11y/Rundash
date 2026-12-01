@@ -6,11 +6,11 @@ import { ewma, intensityTrendPct, statusFromTrend, STATUS_TEXT, BF_DAYS, LI_DAYS
 import { recoveryAt, recoveryHours, pctFromRemaining, recoveryState, recoveryAdvice } from "./recovery.mjs";
 import { lthrZones, paceZones } from "./zones.mjs";
 import { efficiencyScore, efficiencyLevel } from "./efficiency.mjs";
-import { runningFitness, racePredictor, trainingEffect, vo2FromRun, vdotFromEfforts, rfFromMarathonMinutes } from "./fitness.mjs";
+import { runningFitness, racePredictor, trainingEffect, vo2FromRun, vdotFromEfforts, rfFromMarathonMinutes, detrainLoss } from "./fitness.mjs";
 import { loadLevel } from "./load.mjs";
 import { trainingEffectFromEpoc, activityClass, baseRemaining, hoursForTe, sleepModifier, rhrModifier, feelModifier, readiness, teExtended, hoursForTeExtended, calibrateScale, pearson } from "./epoc.mjs";
 
-export const ALGORITHM_VERSION = "1.6.1";
+export const ALGORITHM_VERSION = "1.7.0";
 
 export const METHODS = {
   trainingLoad: "est. (TRIMP, calibrated to COROS examples 99/199/295)",
@@ -35,36 +35,56 @@ export const METHODS = {
 };
 
 // Resolve athlete thresholds from intervals.icu rows (+ optional user overrides).
-// Threshold pace (est.) from the pace-HR relationship of steady running in the last 90 days:
-// weighted linear fit of grade-adjusted speed against HR, evaluated at LTHR (COROS describes
-// Running Fitness / zones as based on "the relationship between the heart rate and pace").
-// Fallback: ~88% of VO2max (Daniels threshold) when the fit is not usable.
-export function estimateThresholdPace({ activities, actMetrics, lthr, vo2max, today = dayKey(new Date()) }) {
-  const cutoff = Date.parse(addDays(today, -90));
+// Threshold pace (est.) from the pace-HR relationship of steady running (COROS describes
+// Running Fitness / zones as based on "the relationship between the heart rate and pace"):
+// weighted linear fit of grade-adjusted speed against HR, evaluated at LTHR.
+// - Recent running counts most: each run's weight halves every 21 days (90-day pool), so a drop
+//   in fitness shows within weeks rather than when old runs leave the window.
+// - No hard switches: the recent fit is blended with a longer-term fit (365 days, 60-day
+//   half-life) in proportion to how much recent data there is, and that in turn with ~88% of
+//   VO2max (Daniels threshold) when there is very little data at all.
+// - The slope is shrunk toward a typical 0.02 m/s per bpm, so a few runs at similar HR still
+//   give a stable answer instead of failing.
+const POP_SLOPE = 0.02, SLOPE_PRIOR = 1800 * 25;
+function paceHrFit({ activities, actMetrics, lthr, today, days, halfLife }) {
+  const end = Date.parse(addDays(today, 1)), cutoff = Date.parse(addDays(today, -days));
   const agg = {};
+  let rawSec = 0;
   for (const a of activities || []) {
-    if (!/run/i.test(a.sport || "") || Date.parse(a.date) < cutoff) continue;
+    const t = Date.parse(a.date);
+    if (!/run/i.test(a.sport || "") || t < cutoff || t >= end) continue;
+    const w = 0.5 ** ((end - t) / 864e5 / halfLife);
     for (const [hr, [sec, vs]] of Object.entries((actMetrics[a.id] || {}).hrSpeedBins || {})) {
-      const e = (agg[hr] ||= [0, 0]); e[0] += sec; e[1] += vs;
+      const e = (agg[hr] ||= [0, 0, 0]); e[0] += sec * w; e[1] += vs * w; e[2] += sec; rawSec += sec;
     }
   }
-  const pts = Object.entries(agg).filter(([, [sec]]) => sec >= 60).map(([hr, [sec, vs]]) => ({ x: +hr + 1, y: vs / sec, w: sec }));
+  const pts = Object.entries(agg).filter(([, [, , raw]]) => raw >= 60).map(([hr, [sec, vs]]) => ({ x: +hr + 1, y: vs / sec, w: sec }));
   const W = pts.reduce((s, p) => s + p.w, 0);
-  if (lthr && pts.length >= 5 && W >= 1800) {
-    const mx = pts.reduce((s, p) => s + p.w * p.x, 0) / W, my = pts.reduce((s, p) => s + p.w * p.y, 0) / W;
-    const sxx = pts.reduce((s, p) => s + p.w * (p.x - mx) ** 2, 0), sxy = pts.reduce((s, p) => s + p.w * (p.x - mx) * (p.y - my), 0);
-    const xs = pts.map((p) => p.x), spread = Math.max(...xs) - Math.min(...xs);
-    if (sxx > 0 && sxy > 0 && spread >= 12) {
-      const v = my + (sxy / sxx) * (lthr - mx);
-      if (v > 2 && v < 6.5) return { tpSecPerKm: round(1000 / v, 1), source: `est. (pace-HR fit, ${pts.length} HR bins, ${Math.round(W / 60)} min of running, 90 days)` };
-    }
-  }
+  if (!lthr || !W) return null;
+  const mx = pts.reduce((s, p) => s + p.w * p.x, 0) / W, my = pts.reduce((s, p) => s + p.w * p.y, 0) / W;
+  const sxx = pts.reduce((s, p) => s + p.w * (p.x - mx) ** 2, 0), sxy = pts.reduce((s, p) => s + p.w * (p.x - mx) * (p.y - my), 0);
+  const slope = Math.max(0.005, (sxy + SLOPE_PRIOR * POP_SLOPE) / (sxx + SLOPE_PRIOR));
+  const v = my + slope * (lthr - mx);
+  return v > 2 && v < 6.5 ? { v, W, bins: pts.length, minutes: Math.round(rawSec / 60) } : null;
+}
+
+export function estimateThresholdPace({ activities, actMetrics, lthr, vo2max, today = dayKey(new Date()) }) {
+  let vVo2 = null;
   if (vo2max) {
     const target = 0.88 * vo2max; // ml/kg/min at threshold
-    const vMpm = (-0.182258 + Math.sqrt(0.182258 ** 2 + 4 * 0.000104 * (target + 4.6))) / (2 * 0.000104);
-    return { tpSecPerKm: round(1000 / (vMpm / 60), 1), source: "est. (88% of VO2max)" };
+    vVo2 = (-0.182258 + Math.sqrt(0.182258 ** 2 + 4 * 0.000104 * (target + 4.6))) / (2 * 0.000104) / 60;
   }
-  return null;
+  const blend = (fit, prior, W0) => (!fit ? prior : prior == null ? fit.v : (fit.W * fit.v + W0 * prior) / (fit.W + W0));
+  const long = paceHrFit({ activities, actMetrics, lthr, today, days: 365, halfLife: 60 });
+  const recent = paceHrFit({ activities, actMetrics, lthr, today, days: 90, halfLife: 21 });
+  const vLong = blend(long, vVo2, 600);
+  const v = blend(recent, vLong, 1800);
+  if (!v) return null;
+  const recentShare = recent ? recent.W / (recent.W + 1800) : 0;
+  const source = recent || long
+    ? `est. (pace-HR fit, ${recent ? recent.minutes : 0} min in 90 days, recent runs weighted most${recentShare < 0.5 ? "; little recent data, leaning on longer-term" : ""})`
+    : "est. (88% of VO2max)";
+  return { tpSecPerKm: round(1000 / v, 1), source, recentShare: round(recentShare, 2) };
 }
 
 export function resolveSettings(rawActivities, wellness, overrides = {}, estimates = {}) {
@@ -154,47 +174,54 @@ export function computeAll({ activities, actMetrics = {}, wellness = [], setting
   const fallbackVo2 = median(runs.slice(-10).map((a) => vo2FromRun(a.speed, a.heartRateAvg, settings.max)));
   const vo2max = garminVo2 || fallbackVo2;
 
-  // Six-week window inputs
-  const cutoff = Date.parse(addDays(today, -42));
-  const recentRuns = runs.filter((a) => Date.parse(a.date) >= cutoff);
-  const sprintMps = Math.max(0, ...recentRuns.map((a) => perAct[a.id].best60sMps || 0)) || null;
-  const longestRunKm6w = recentRuns.length ? Math.max(...recentRuns.map((a) => a.distance || 0)) : null;
-  const tpMps = settings.tpSecPerKm ? 1000 / settings.tpSecPerKm : null;
-  // Performance anchor: best VDOT from 3k-half best efforts, last 6 weeks, else last 90 days.
-  const perfIn = (days) => {
-    const c = Date.parse(addDays(today, -days));
-    const vs = runs.filter((a) => Date.parse(a.date) >= c).map((a) => vdotFromEfforts(perAct[a.id].bestEfforts)).filter(Boolean);
-    return vs.length ? Math.max(...vs) : null;
-  };
-  const perfVdot = perfIn(42) || perfIn(90);
-  const rf = runningFitness({ tpMps, vo2max, sprintMps, perfVdot });
-  const predictor = racePredictor({ vdot: rf.vdot, longestRunKm6w });
-  const mMin = predictor?.marathon?.seconds ? predictor.marathon.seconds / 60 : null;
-  const rfScore = { male: rfFromMarathonMinutes(mMin, "male"), female: rfFromMarathonMinutes(mMin, "female") };
-  rf.score = rfScore.male;
-
-  // ---- Running Fitness over time: recomputed as of past dates using only data available then ----
+  // ---- Running Fitness, as of any day, using only data available then ----
   const tpIsEstimate = /est\./.test(settings.sources?.tpSecPerKm || "") || !settings.tpSecPerKm;
+  const runMinIn42 = (day) => { const e = Date.parse(addDays(day, 1)), c = Date.parse(addDays(day, -41)); return runs.reduce((s, a) => { const t = Date.parse(a.date); return t >= c && t < e ? s + (a.duration || 0) / 60 : s; }, 0); };
+  const firstRunDay = runs.length ? String(runs[0].date).slice(0, 10) : null;
+  // Typical 6-week running volume: median of weekly samples over the year before `day`
+  // (only once 6 weeks of history exist), so a runner who always trains lightly is not penalised.
+  const volumeRatioAt = (day) => {
+    if (!firstRunDay) return null;
+    const samples = [];
+    for (let w = 1; w <= 52; w++) { const d = addDays(day, -7 * w); if (d >= addDays(firstRunDay, 41)) samples.push(runMinIn42(d)); }
+    if (samples.length < 8) return null;
+    const ref = median(samples);
+    return ref > 0 ? runMinIn42(day) / ref : null;
+  };
   const fitnessAt = (day) => {
     const end = Date.parse(addDays(day, 1));
     const upTo = runs.filter((a) => Date.parse(a.date) < end);
     if (!upTo.length) return null;
+    const isToday = day === today;
     const vRows = vo2Rows.filter((w) => String(w.id) <= day);
-    const vo2 = day === today ? vo2max : vRows.length ? vRows[vRows.length - 1].vo2max : median(upTo.slice(-10).map((a) => vo2FromRun(a.speed, a.heartRateAvg, settings.max)));
+    const vo2 = isToday ? vo2max : vRows.length ? vRows[vRows.length - 1].vo2max : median(upTo.slice(-10).map((a) => vo2FromRun(a.speed, a.heartRateAvg, settings.max)));
     const c42 = Date.parse(addDays(day, -42));
     const r6 = upTo.filter((a) => Date.parse(a.date) >= c42);
-    if (!r6.length) return null;
     const sprint = Math.max(0, ...r6.map((a) => perAct[a.id].best60sMps || 0)) || null;
-    const longest = Math.max(...r6.map((a) => a.distance || 0));
-    const tpSec = tpIsEstimate && day !== today ? estimateThresholdPace({ activities: upTo, actMetrics: perAct, lthr: settings.lthr, vo2max: vo2, today: day })?.tpSecPerKm : settings.tpSecPerKm;
+    const longest = r6.length ? Math.max(...r6.map((a) => a.distance || 0)) : 0;   // no runs = no long run
+    const gapDays = Math.floor((end - Date.parse(upTo[upTo.length - 1].date)) / 864e5);
+    const tpSec = tpIsEstimate && !isToday ? estimateThresholdPace({ activities: upTo, actMetrics: perAct, lthr: settings.lthr, vo2max: vo2, today: day })?.tpSecPerKm : settings.tpSecPerKm;
+    // Performance anchor: best VDOT from 3k-half best efforts, last 6 weeks, else last 90 days.
     const pIn = (n) => { const c = Date.parse(addDays(day, -n)); const vs = upTo.filter((a) => Date.parse(a.date) >= c).map((a) => vdotFromEfforts(perAct[a.id].bestEfforts)).filter(Boolean); return vs.length ? Math.max(...vs) : null; };
-    const f = runningFitness({ tpMps: tpSec ? 1000 / tpSec : null, vo2max: vo2, sprintMps: sprint, perfVdot: pIn(42) || pIn(90) });
-    const pr = racePredictor({ vdot: f.vdot, longestRunKm6w: longest });
+    const perf = pIn(42) || pIn(90);
+    const volumeRatio = volumeRatioAt(day);
+    const loss = detrainLoss(upTo.map((a) => Date.parse(a.date)), end);
+    const f = runningFitness({ tpMps: tpSec ? 1000 / tpSec : null, vo2max: vo2, sprintMps: sprint, perfVdot: perf, loss });
+    const pr = racePredictor({ vdot: f.vdot, longestRunKm6w: longest, volumeRatio });
     const mm = pr?.marathon?.seconds ? pr.marathon.seconds / 60 : null;
-    return { date: day, score: { male: rfFromMarathonMinutes(mm, "male"), female: rfFromMarathonMinutes(mm, "female") }, abilities: f.abilitiesBySex,
-      predictor: pr ? Object.fromEntries(Object.entries(pr).map(([k, v]) => [k, v?.seconds ?? null])) : null, thresholdPace: tpSec || null };
+    const score = { male: rfFromMarathonMinutes(mm, "male"), female: rfFromMarathonMinutes(mm, "female") };
+    return { day, f, pr, score, perf, longest, gapDays, volumeRatio, tpSec };
   };
-  const fitnessHistory = Array.from({ length: 53 }, (_, i) => fitnessAt(addDays(today, -7 * (52 - i)))).filter(Boolean);
+  const nowFit = fitnessAt(today) || { f: runningFitness({}), pr: null, score: { male: null, female: null }, perf: null };
+  const rf = nowFit.f, predictor = nowFit.pr, rfScore = nowFit.score, perfVdot = nowFit.perf;
+  rf.score = rfScore.male;
+  const fitnessHistory = Array.from({ length: 53 }, (_, i) => addDays(today, -7 * (52 - i))).map((day) => {
+    const x = day === today ? nowFit : fitnessAt(day);
+    if (!x || !x.pr) return null;
+    return { date: day, score: x.score, abilities: x.f.abilitiesBySex,
+      predictor: Object.fromEntries(Object.entries(x.pr).map(([k, v]) => [k, v?.seconds ?? null])), thresholdPace: x.tpSec || null,
+      gapDays: x.gapDays, volumeRatio: x.volumeRatio != null ? round(x.volumeRatio, 2) : null };
+  }).filter(Boolean);
 
   // Per-activity derived metrics
   const runLoads90 = runs.filter((a) => Date.parse(a.date) >= Date.parse(addDays(today, -90))).map((a) => perAct[a.id].load);
@@ -327,7 +354,7 @@ export function computeAll({ activities, actMetrics = {}, wellness = [], setting
       status: cur.status, statusText: STATUS_TEXT[cur.status] || null, recovery, recoveryTime, recoveryFit,
       weekLoad: weeks.length ? weeks[weeks.length - 1].load : 0, recommendedWeekLoad: recommended,
       vo2max: vo2max ? round(vo2max, 1) : null, vo2Source: garminVo2 ? "Garmin" : fallbackVo2 ? "est." : null,
-      runningFitness: { score: rf.score, abilities: rf.abilities, scoreBySex: rfScore, abilitiesBySex: rf.abilitiesBySex, speedSource: rf.speedSource, history: fitnessHistory },
+      runningFitness: { score: rf.score, abilities: rf.abilities, scoreBySex: rfScore, abilitiesBySex: rf.abilitiesBySex, speedSource: rf.speedSource, gapDays: nowFit.gapDays ?? null, gapLoss: rf.gapLoss ?? 0, volumeRatio: nowFit.volumeRatio != null ? round(nowFit.volumeRatio, 2) : null, history: fitnessHistory },
       performanceVdot: perfVdot ? round(perfVdot, 1) : null, racePredictor: predictor,
     },
     series,
